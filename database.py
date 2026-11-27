@@ -9,7 +9,7 @@ load_dotenv()
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://medicloud:medicloud123@187.127.150.252:5433/medicloud_db"
+    "postgresql://medicloud:medicloud123@187.126.113.69:5433/medicloud_db"
 )
 
 engine = create_engine(DATABASE_URL)

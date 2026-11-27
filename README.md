@@ -21,10 +21,10 @@ Open Docker Desktop → wait for it to say "Running"
 
 ### Step 2 — Check your .env file
 ```
-DATABASE_URL=postgresql://medicloud:medicloud123@187.127.150.252:5433/medicloud_db
+DATABASE_URL=postgresql://medicloud:medicloud123@187.126.113.69:5433/medicloud_db
 HOST=0.0.0.0
 PORT=8001
-ALLOWED_ORIGINS=https://medicloud.mooo.com,http://localhost:5173
+ALLOWED_ORIGINS=https://healthycianlab.com,https://medicloud.mooo.com,http://localhost:5173
 ```
 
 ### Step 3 — Double-click docker-start.bat
@@ -62,7 +62,7 @@ docker-compose up -d --build  # Rebuild after code changes
 5. Ask maintenance boy to enable LIS/TCP on each machine
 6. Click Connect All
 7. Run one test sample
-8. Check medicloud.mooo.com → Results ✅
+8. Check healthycianlab.com → Results ✅
 ```
 
 ---
