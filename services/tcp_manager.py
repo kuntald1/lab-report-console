@@ -10,6 +10,7 @@ Two connection modes:
 """
 
 import errno
+import json
 import socket
 import threading
 import time
@@ -203,6 +204,226 @@ def _unframe(raw_bytes: bytes) -> str:
     return out.decode("ascii", errors="ignore").strip()
 
 
+# ── Folding a repeat transmission into the tube's existing row ─
+# An analyser sends the same sample more than once: the operator reruns a test,
+# or dumps a whole date range at the end of the day. Each transmission used to
+# become a row of its own, and because a report reads only the newest row for an
+# accession, whatever came in the earlier transmission dropped off it — a lipid
+# profile whose triglycerides arrived separately printed without them.
+#
+# A parameter the row does not yet carry is added. One it carries already is
+# refreshed from this transmission, because a sample is usually rerun precisely
+# when the first reading was not to be trusted, and the analyser is the authority
+# on its own figures — with one exception, which is the whole point of the mark:
+# a figure a person typed by hand is their judgement, and the machine does not
+# get to write over it. Every refusal and every refresh goes to the log, so the
+# row never changes shape without saying so.
+
+
+def _param_key(p: dict) -> str:
+    """How one transmission's parameters are lined up against another's.
+
+    Case and surrounding space are ignored. % and # are not: LYM% and LYM# are
+    different measurements, and folding them together would lose one of them.
+    """
+    return (p.get("param") or p.get("name") or "").strip().upper()
+
+
+def _same_value(a, b) -> bool:
+    """True when two readings of one parameter say the same thing.
+
+    Compared as numbers where both are numbers, because an analyser is not
+    consistent about trailing zeros — 3.2 and 3.20 are one reading, not two.
+    """
+    sa = ("" if a is None else str(a)).strip()
+    sb = ("" if b is None else str(b)).strip()
+    if sa.upper() == sb.upper():
+        return True
+    try:
+        return float(sa) == float(sb)
+    except (TypeError, ValueError):
+        return False
+
+
+def _merge_into_existing(db, device_id: int, barcode: str, patient, parsed: dict,
+                         raw_data: str):
+    """Fold this transmission into the row this tube already has.
+
+    Missing parameters are added, changed ones are refreshed, and any parameter
+    carrying the hand-typed mark is left exactly as it stands.
+
+    Returns (result_id, added, refreshed, patient_name) when it has taken charge
+    of the transmission, or None to mean "save it the ordinary way" — for an
+    unknown barcode, a tube with no row yet, or a reading from another machine.
+    """
+    # Same two lookups the ordinary save path runs after its insert, repeated
+    # here rather than shared, so that path keeps working exactly as it does.
+    resolved_accession = None
+    resolved_patient_id = patient.id if patient else None
+
+    row = db.execute(text("""
+        SELECT bi.accession_number, b.patient_id
+        FROM bill_items bi JOIN bills b ON b.id = bi.bill_id
+        WHERE bi.accession_number = :code
+        ORDER BY bi.id DESC LIMIT 1
+    """), {"code": barcode}).fetchone()
+
+    if row:
+        resolved_accession, resolved_patient_id = row[0], row[1]
+    elif patient:
+        row2 = db.execute(text("""
+            SELECT bi.accession_number
+            FROM bill_items bi JOIN bills b ON b.id = bi.bill_id
+            WHERE b.patient_id = :pid AND bi.accession_number IS NOT NULL
+            ORDER BY bi.id DESC LIMIT 1
+        """), {"pid": patient.id}).fetchone()
+        if row2:
+            resolved_accession = row2[0]
+
+    if not resolved_accession or not resolved_patient_id:
+        return None             # no tube to merge into — save it normally
+
+    # Only ever into rows from the SAME machine. A tube's electrolytes come off
+    # the EC 90 and its biochemistry off the XL 200, and a reference range is
+    # looked up against the device the reading came from: moving a reading onto
+    # another machine's row would print it against the wrong range.
+    #
+    # Every row for this tube is read, not just the newest, because a machine
+    # need not put a sample in one row: the Maglumi X3 sends TSH, TT3 and TT4 as
+    # three transmissions seconds apart, so the tube sits across three rows with
+    # one reading each. A reading is refreshed in whichever row already holds it
+    # — adding it to the newest row instead would leave the same test on the
+    # report twice, once from each row.
+    rows = db.execute(text("""
+        SELECT id, parsed_data, raw_data
+        FROM lab_results
+        WHERE accession_number = :acc AND device_id = :did AND patient_id = :pid
+        ORDER BY id
+    """), {"acc": resolved_accession, "did": device_id,
+           "pid": resolved_patient_id}).fetchall()
+
+    tube = []                       # [rid, stored dict, raw text, parameter list]
+    for r in rows or []:
+        stored = r[1]
+        if isinstance(stored, str):
+            stored = json.loads(stored)
+        if not isinstance(stored, dict):
+            continue
+        ps = stored.get("parameters")
+        if isinstance(ps, list):
+            tube.append([r[0], stored, r[2], ps])
+
+    if not tube:
+        return None             # first transmission for this tube — save it normally
+
+    where = {}                      # parameter name -> (which row, which position)
+    for ri, (_rid, _stored, _raw, ps) in enumerate(tube):
+        for pi, p in enumerate(ps):
+            k = _param_key(p)
+            if k and k not in where:
+                where[k] = (ri, pi)
+
+    incoming = {}
+    for p in (parsed.get("parameters") or []):
+        k = _param_key(p)
+        if k and k not in incoming:
+            incoming[k] = p
+
+    nm = db.execute(text("SELECT patient_name FROM patients WHERE id = :pid"),
+                    {"pid": resolved_patient_id}).fetchone()
+    patient_name = nm[0] if nm else None
+    newest_rid = tube[-1][0]
+
+    # Where this transmission sends the same figure the tube already holds, or
+    # sends nothing for it, the stored reading is left alone. Where it disagrees,
+    # the analyser's figure replaces it — unless a person typed that figure,
+    # which is the one case the machine does not get to overrule.
+    touched, refreshed, added = set(), 0, 0
+    for k, inc in incoming.items():
+        if k in where:
+            ri, pi = where[k]
+            p = tube[ri][3][pi]
+            if _same_value(p.get("value"), inc.get("value")):
+                continue
+            if p.get("edited"):
+                add_log(device_id,
+                    f"🔒 {barcode}: {k} stays {p.get('value')} — typed by hand; the "
+                    f"machine's {inc.get('value')} was not written over it", "info")
+                continue
+            # Take the analyser's fields over the stored ones, but keep what the
+            # row has gained since (a calculated marker, a pick list), which the
+            # analyser knows nothing about.
+            fresh = dict(p)
+            fresh.update({kk: vv for kk, vv in inc.items() if vv is not None})
+            if p.get("flag_manual"):
+                # A flag a person set by hand is their judgement, not the machine's.
+                fresh["flag"] = p.get("flag")
+                fresh["flag_manual"] = p["flag_manual"]
+            tube[ri][3][pi] = fresh
+            touched.add(ri)
+            refreshed += 1
+            add_log(device_id,
+                f"🔄 {barcode}: {k} updated {p.get('value')} → {inc.get('value')} "
+                f"in Result #{tube[ri][0]}", "info")
+        else:
+            tube[-1][3].append(inc)
+            touched.add(len(tube) - 1)
+            added += 1
+
+    if not touched:
+        # Every reading is already on the tube and they all agree, so there is
+        # nothing worth writing — a second row would only repeat what is there.
+        # A transmission did arrive, though, and before merging that meant an
+        # insert, whose trigger carried the test from received to tested. So
+        # the accession is written back over itself on the newest row: the row
+        # is left exactly as it stands and trg_advance_status_on_result fires,
+        # which keeps a resent sample moving on as it always did.
+        try:
+            db.execute(text("UPDATE lab_results SET accession_number = :acc WHERE id = :id"),
+                       {"acc": resolved_accession, "id": newest_rid})
+            db.commit()
+        except Exception:
+            db.rollback()      # the status nudge is a convenience, never the point
+        return (newest_rid, 0, 0, patient_name)
+
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for ri in sorted(touched):
+        row_id, stored, stored_raw, ps = tube[ri]
+        stored["parameters"] = ps
+
+        # Keep what the machine actually sent, for when a value has to be traced.
+        joined_raw = stored_raw or ""
+        if raw_data and raw_data not in joined_raw:
+            joined_raw = f"{joined_raw}\n\n--- merged {stamp} ---\n{raw_data}".strip()
+
+        # accession_number is set to the value it already holds, so nothing
+        # about the row changes — but the database's trg_advance_status_on_result
+        # is declared AFTER INSERT OR UPDATE OF accession_number, and Postgres
+        # fires an UPDATE OF trigger on the columns NAMED in SET whether or not
+        # their value moves. Writing a new row used to fire it on the insert and
+        # carry the test from received to tested; merging updates a row instead,
+        # so without this a sample put back for a rerun would have its figures
+        # come back while the test itself stayed stuck at received.
+        db.execute(text("""
+            UPDATE lab_results
+            SET parsed_data      = CAST(:pd AS json),
+                test_name        = :tn,
+                raw_data         = :raw,
+                accession_number = :acc,
+                status           = CASE WHEN status = 'pending' THEN 'completed' ELSE status END
+            WHERE id = :id
+        """), {
+            "pd":  json.dumps(stored),
+            "tn":  f"{stored.get('device_type', 'Unknown')} ({len(ps)} params)",
+            "raw": joined_raw,
+            "acc": resolved_accession,
+            "id":  row_id,
+        })
+
+    db.commit()
+    return (newest_rid, added, refreshed, patient_name)
+
+
 # ── Save result ───────────────────────────────────────────────
 
 def save_result(device_id: int, raw_data: str, device_type: str = "Hematology"):
@@ -250,6 +471,48 @@ def save_result(device_id: int, raw_data: str, device_type: str = "Hematology"):
 
         db      = SessionLocal()
         patient = db.query(Patient).filter(Patient.barcode == barcode).first()
+
+        # ── Repeat transmission for a tube already on file ────
+        # Adds only what the row is missing; anything else drops through to the
+        # ordinary save below, which is untouched. A failure here does the same,
+        # so the result is stored either way.
+        merged = None
+        try:
+            merged = _merge_into_existing(db, device_id, barcode, patient, parsed, raw_data)
+        except Exception as merge_error:
+            db.rollback()
+            merged = None
+            add_log(device_id,
+                f"⚠️ Could not merge into the existing result ({merge_error}) "
+                f"— saving as a new result", "warn")
+
+        if merged:
+            m_rid, m_added, m_updated, m_name = merged
+            db.close()
+            with device_lock:
+                if device_id in device_states:
+                    device_states[device_id]["total"]        += 1
+                    device_states[device_id]["last_barcode"]  = barcode
+            if m_added or m_updated:
+                what = []
+                if m_added:
+                    what.append(f"{m_added} added")
+                if m_updated:
+                    what.append(f"{m_updated} updated")
+                add_log(device_id,
+                    f"➕ Result #{m_rid} — {', '.join(what)} — "
+                    f"Barcode: {barcode} — Patient: {m_name}", "success")
+                add_scan(device_id, device_name, barcode, "success",
+                    f"Merged into Result #{m_rid} for {m_name} ({', '.join(what)})",
+                    params)
+            else:
+                add_log(device_id,
+                    f"⏭️ Already recorded in Result #{m_rid} — Barcode: {barcode} "
+                    f"— nothing new to add", "info")
+                add_scan(device_id, device_name, barcode, "duplicate",
+                    f"All {params} parameter(s) already present in Result #{m_rid}", params)
+            return m_rid
+        # ─────────────────────────────────────────────────────
 
         result  = LabResult(
             patient_id  = patient.id if patient else None,
