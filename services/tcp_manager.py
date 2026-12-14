@@ -424,6 +424,62 @@ def _merge_into_existing(db, device_id: int, barcode: str, patient, parsed: dict
     return (newest_rid, added, refreshed, patient_name)
 
 
+
+# ── The number arrived in the wrong box ───────────────────────
+# The operator types the sample's number into the analyser, and on a machine
+# with more than one identifier box it does not always go into the box the LIS
+# reads. An Erba H560 run came in with the tube's number (HC64627A) typed into
+# Name and an unrelated number in Sample ID, so the transmission was filed under
+# a code no patient has and the report stayed empty while the figures sat in the
+# database.
+#
+# This is only ever consulted once the number the analyser sent has matched
+# nothing — no patient, no issued accession. The other identifiers in the SAME
+# transmission are then checked, and only an EXACT match to an accession number
+# that has actually been issued (or to a registered patient barcode) is taken.
+# Never a partial match, never a guess, and never anything when two fields point
+# at two different tubes, because there is then no telling which one the sample
+# came from. Matching nothing leaves the transmission to save without a patient,
+# exactly as it does today.
+
+
+def _accession_from_other_fields(db, parsed: dict, sent_code: str):
+    """An identifier elsewhere in this transmission that is on file, or None."""
+    SKIP_KEYS = {"protocol", "parsed_at", "device_type", "raw", "raw_data"}
+    sent = (sent_code or "").strip().upper()
+    seen, codes = set(), []
+    for k, v in (parsed or {}).items():
+        if k in SKIP_KEYS or not isinstance(v, str):
+            continue
+        c = v.strip().upper()
+        if len(c) < 4 or c in ("UNKNOWN", sent) or c in seen:
+            continue
+        if not c.replace("-", "").replace("_", "").isalnum():
+            continue
+        seen.add(c)
+        codes.append(c)
+
+    acc_hits, pat_hits = set(), set()
+    for c in codes:
+        row = db.execute(text(
+            "SELECT accession_number FROM bill_items WHERE accession_number = :c LIMIT 1"
+        ), {"c": c}).fetchone()
+        if row:
+            acc_hits.add(row[0])
+            continue
+        row = db.execute(text(
+            "SELECT barcode FROM patients WHERE barcode = :c LIMIT 1"
+        ), {"c": c}).fetchone()
+        if row:
+            pat_hits.add(row[0])
+
+    if len(acc_hits) == 1:
+        return acc_hits.pop()
+    if not acc_hits and len(pat_hits) == 1:
+        return pat_hits.pop()
+    return None
+
+
 # ── Save result ───────────────────────────────────────────────
 
 def save_result(device_id: int, raw_data: str, device_type: str = "Hematology"):
@@ -471,6 +527,32 @@ def save_result(device_id: int, raw_data: str, device_type: str = "Hematology"):
 
         db      = SessionLocal()
         patient = db.query(Patient).filter(Patient.barcode == barcode).first()
+
+        # ── The number the analyser sent belongs to nobody ────
+        # Only then is the rest of the transmission looked at (see
+        # _accession_from_other_fields above). Everything below — the merge, the
+        # insert, the accession resolution — then runs exactly as it does for a
+        # sample whose number arrived in the box the LIS reads. A failure here
+        # changes nothing: the transmission goes on to save as it would have.
+        if not patient:
+            try:
+                known = db.execute(text(
+                    "SELECT 1 FROM bill_items WHERE accession_number = :c LIMIT 1"
+                ), {"c": barcode}).fetchone()
+                if not known:
+                    alt = _accession_from_other_fields(db, parsed, barcode)
+                    if alt:
+                        add_log(device_id,
+                            f"🔎 {barcode} is on no patient — this transmission also "
+                            f"carries {alt}, which is on file; filing it under that",
+                            "info")
+                        barcode = alt
+                        patient = db.query(Patient).filter(Patient.barcode == barcode).first()
+            except Exception as recover_error:
+                db.rollback()
+                add_log(device_id,
+                    f"⚠️ Could not check this transmission's other fields "
+                    f"({recover_error}) — carrying on with {barcode}", "warn")
 
         # ── Repeat transmission for a tube already on file ────
         # Adds only what the row is missing; anything else drops through to the
